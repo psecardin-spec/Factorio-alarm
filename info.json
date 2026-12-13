@@ -1,0 +1,11 @@
+{
+  "name": "speaker-alerts",
+  "version": "0.1.0",
+  "title": "Speaker Alerts",
+  "author": "Factorio Project",
+  "contact": "",
+  "homepage": "",
+  "description": "Ouvre une fenêtre listant les alertes actives des haut-parleurs programmables. Toggleable window listing active programmable speaker alerts (Factorio 2.0).",
+  "factorio_version": "2.0",
+  "dependencies": ["base >= 2.0.0"]
+}
