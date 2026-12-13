@@ -1,6 +1,6 @@
 --[[
-  Speaker Alerts — lists every programmable speaker configured as an alert
-  source (show_alert), with active vs inactive status.
+  Speaker Alerts — dense permanent list of programmable speakers with
+  show_alert, circuit stock readout, and compact Go button.
   Factorio 2.1 Lua API.
 ]]
 
@@ -11,14 +11,17 @@ local GUI_FRAME = "speaker_alerts_frame"
 local GUI_LIST = "speaker_alerts_list"
 local GUI_COUNT = "speaker_alerts_count"
 local GUI_PREFIX = "sa_"
-local REFRESH_NTH_TICK = 30
+local REFRESH_NTH_TICK = 45
 local SHORTCUT_NAME = "speaker-alerts-toggle"
 local INPUT_NAME = "speaker-alerts-toggle"
+local ROW_HEIGHT = 28
+local ICON_SIZE = 20
 
 local function ensure_storage()
   storage.gui_open = storage.gui_open or {}
-  --- @type table<uint, { surface_index: uint }>
   storage.speakers = storage.speakers or {}
+  storage.gui_fingerprint = storage.gui_fingerprint or {}
+  storage.gui_row_count = storage.gui_row_count or {}
 end
 
 local function format_clock(tick)
@@ -27,6 +30,21 @@ local function format_clock(tick)
   local minutes = math.floor(total_seconds / 60) % 60
   local hours = math.floor(total_seconds / 3600)
   return string.format("%d:%02d:%02d", hours, minutes, seconds)
+end
+
+local function format_number(n)
+  if n == nil then
+    return "?"
+  end
+  n = math.floor(n + 0.0)
+  local sign = ""
+  if n < 0 then
+    sign = "-"
+    n = -n
+  end
+  local s = tostring(n)
+  -- Keep compact for huge Pyanodon stocks (no thousands separators).
+  return sign .. s
 end
 
 local function signal_sprite(signal)
@@ -38,6 +56,34 @@ local function signal_sprite(signal)
     return "virtual-signal/" .. signal.name
   end
   return signal_type .. "/" .. signal.name
+end
+
+local function signal_localised_name(signal)
+  if not signal or not signal.name then
+    return { "speaker-alerts.unknown-signal" }
+  end
+  local signal_type = signal.type or "item"
+  local name = signal.name
+  local ok, proto = pcall(function()
+    if signal_type == "item" or signal_type == nil then
+      return prototypes.item[name]
+    elseif signal_type == "fluid" then
+      return prototypes.fluid[name]
+    elseif signal_type == "virtual" then
+      return prototypes.virtual_signal[name]
+    elseif signal_type == "entity" then
+      return prototypes.entity[name]
+    elseif signal_type == "recipe" then
+      return prototypes.recipe[name]
+    elseif signal_type == "space-location" then
+      return prototypes.space_location and prototypes.space_location[name]
+    end
+    return nil
+  end)
+  if ok and proto and proto.localised_name then
+    return proto.localised_name
+  end
+  return name
 end
 
 local function surface_name(surface_index)
@@ -52,7 +98,6 @@ local function is_programmable_speaker(entity)
   return entity and entity.valid and entity.type == "programmable-speaker"
 end
 
---- Configured as alert source when Show alert is checked.
 local function alert_params_of(entity)
   if not is_programmable_speaker(entity) then
     return nil
@@ -64,11 +109,6 @@ local function alert_params_of(entity)
     return nil
   end
   return params
-end
-
-local function is_alert_configured(entity)
-  local params = alert_params_of(entity)
-  return params ~= nil and params.show_alert == true
 end
 
 local function register_speaker(entity)
@@ -101,9 +141,120 @@ local function scan_all_speakers()
   end
 end
 
---- Active custom alerts keyed by speaker unit_number (and orphaned by position).
---- @param player LuaPlayer
---- @return table<uint, table>, table[]
+--- Sum first_signal across red+green (what the speaker effectively sees).
+local function read_wire_signal(behavior, signal)
+  if not behavior or not behavior.valid or not signal or not signal.name then
+    return nil
+  end
+  local total = 0
+  local any = false
+  local connectors = {
+    defines.wire_connector_id.circuit_red,
+    defines.wire_connector_id.circuit_green,
+  }
+  for _, connector in ipairs(connectors) do
+    local ok, network = pcall(function()
+      return behavior.get_circuit_network(connector)
+    end)
+    if ok and network and network.valid then
+      local ok2, value = pcall(function()
+        return network.get_signal(signal)
+      end)
+      if ok2 then
+        total = total + (value or 0)
+        any = true
+      end
+    end
+  end
+  if not any then
+    return nil
+  end
+  return total
+end
+
+--- Build stock caption + numeric fingerprint from circuit condition.
+--- @return LocalisedString|string, string, boolean|nil fulfilled
+local function stock_info_from_entity(entity)
+  local ok, behavior = pcall(function()
+    return entity.get_control_behavior()
+  end)
+  if not ok or not behavior or not behavior.valid then
+    return { "speaker-alerts.stock-na" }, "na", nil
+  end
+
+  local ok_c, condition = pcall(function()
+    return behavior.circuit_condition
+  end)
+  if not ok_c or not condition then
+    return { "speaker-alerts.stock-na" }, "na", nil
+  end
+
+  local fulfilled = condition.fulfilled
+  local first = condition.first_signal
+  if not first or not first.name then
+    return { "speaker-alerts.stock-na" }, "na", fulfilled
+  end
+
+  local current = read_wire_signal(behavior, first)
+  local first_name = signal_localised_name(first)
+
+  if condition.second_signal and condition.second_signal.name then
+    local second = condition.second_signal
+    local second_val = read_wire_signal(behavior, second)
+    local second_name = signal_localised_name(second)
+    local caption = {
+      "speaker-alerts.stock-compare",
+      first_name,
+      format_number(current),
+      condition.comparator or "<",
+      second_name,
+      format_number(second_val),
+    }
+    local fp = string.format(
+      "c:%s:%s:%s:%s:%s",
+      first.name,
+      tostring(current),
+      condition.comparator or "<",
+      second.name,
+      tostring(second_val)
+    )
+    return caption, fp, fulfilled
+  end
+
+  local threshold = condition.constant
+  if threshold == nil then
+    threshold = 0
+  end
+
+  if current == nil then
+    local caption = {
+      "speaker-alerts.stock-threshold-only",
+      format_number(threshold),
+      first_name,
+    }
+    return caption, string.format("t:%s:%s:?", first.name, tostring(threshold)), fulfilled
+  end
+
+  if threshold ~= 0 then
+    local pct = math.floor((current / threshold) * 100 + 0.5)
+    local caption = {
+      "speaker-alerts.stock-pct",
+      format_number(threshold),
+      first_name,
+      tostring(pct),
+    }
+    local fp = string.format("p:%s:%s:%s", first.name, tostring(threshold), tostring(current))
+    return caption, fp, fulfilled
+  end
+
+  local caption = {
+    "speaker-alerts.stock-current",
+    first_name,
+    format_number(current),
+  }
+  return caption, string.format("v:%s:%s", first.name, tostring(current)), fulfilled
+end
+
 local function collect_active_alerts(player)
   local by_unit = {}
   local orphans = {}
@@ -167,9 +318,31 @@ local function collect_active_alerts(player)
   return by_unit, orphans
 end
 
---- All configured alert speakers + active status.
---- @param player LuaPlayer
---- @return table[] rows
+local function row_tooltip(row)
+  local parts = {
+    "speaker-alerts.row-tooltip",
+    row.surface_label or "?",
+    string.format("%d, %d", math.floor(row.position.x), math.floor(row.position.y)),
+  }
+  if row.active and row.tick and row.tick > 0 then
+    local age_seconds = math.max(0, math.floor((game.tick - row.tick) / 60))
+    parts[#parts + 1] = format_clock(row.tick)
+    parts[#parts + 1] = tostring(age_seconds)
+    return {
+      "speaker-alerts.row-tooltip-active",
+      parts[2],
+      parts[3],
+      parts[4],
+      parts[5],
+    }
+  end
+  return {
+    "speaker-alerts.row-tooltip",
+    parts[2],
+    parts[3],
+  }
+end
+
 function mod.collect_alerts(player)
   local rows = {}
   if not player or not player.valid then
@@ -184,7 +357,7 @@ function mod.collect_alerts(player)
   local active_by_unit, active_orphans = collect_active_alerts(player)
   local seen = {}
 
-  for unit_number, meta in pairs(storage.speakers) do
+  for unit_number, _ in pairs(storage.speakers) do
     local entity = game.get_entity_by_unit_number(unit_number)
     if not entity or not entity.valid then
       storage.speakers[unit_number] = nil
@@ -207,23 +380,31 @@ function mod.collect_alerts(player)
           icon = active_entry.icon
         end
 
+        local stock_caption, stock_fp, fulfilled = stock_info_from_entity(entity)
+        local active = (active_entry ~= nil) or (fulfilled == true)
+
         rows[#rows + 1] = {
           tick = active_entry and active_entry.tick or 0,
           message = message,
+          message_key = (type(message) == "string") and message or "",
           icon = icon,
           position = entity.position,
           surface_index = entity.surface.index,
           surface_label = surface_name(entity.surface.index),
           unit_number = unit_number,
-          active = active_entry ~= nil,
+          active = active,
+          stock_caption = stock_caption,
+          stock_fp = stock_fp,
         }
       end
     end
   end
 
-  -- Active alerts whose entity was not in the registry (e.g. just before scan).
   for unit_number, entry in pairs(active_by_unit) do
     if not seen[unit_number] then
+      entry.stock_caption = { "speaker-alerts.stock-na" }
+      entry.stock_fp = "na"
+      entry.message_key = (type(entry.message) == "string") and entry.message or ""
       rows[#rows + 1] = entry
       local entity = game.get_entity_by_unit_number(unit_number)
       if entity and entity.valid then
@@ -233,6 +414,9 @@ function mod.collect_alerts(player)
   end
 
   for _, entry in ipairs(active_orphans) do
+    entry.stock_caption = { "speaker-alerts.stock-na" }
+    entry.stock_fp = "na"
+    entry.message_key = (type(entry.message) == "string") and entry.message or ""
     rows[#rows + 1] = entry
   end
 
@@ -242,6 +426,11 @@ function mod.collect_alerts(player)
     end
     if a.active and b.active and a.tick ~= b.tick then
       return a.tick > b.tick
+    end
+    local am = a.message_key or ""
+    local bm = b.message_key or ""
+    if am ~= bm then
+      return am < bm
     end
     if a.surface_index ~= b.surface_index then
       return a.surface_index < b.surface_index
@@ -265,121 +454,133 @@ local function destroy_gui(player)
   end
   ensure_storage()
   storage.gui_open[player.index] = nil
+  storage.gui_fingerprint[player.index] = nil
+  storage.gui_row_count[player.index] = nil
   if player.is_shortcut_available(SHORTCUT_NAME) then
     player.set_shortcut_toggled(SHORTCUT_NAME, false)
   end
 end
 
-local function build_row(list, player, row, index)
+local function set_icon_sprite(icon_el, signal)
+  local sprite = signal_sprite(signal) or "entity/programmable-speaker"
+  local ok = pcall(function()
+    icon_el.sprite = sprite
+  end)
+  if not ok then
+    pcall(function()
+      icon_el.sprite = "entity/programmable-speaker"
+    end)
+  end
+end
+
+local function create_row(list, index)
   local row_flow = list.add({
     type = "flow",
     name = GUI_PREFIX .. "row_" .. index,
     direction = "horizontal",
   })
   row_flow.style.vertical_align = "center"
-  row_flow.style.horizontal_spacing = 8
+  row_flow.style.horizontal_spacing = 6
+  row_flow.style.minimal_height = ROW_HEIGHT
+  row_flow.style.maximal_height = ROW_HEIGHT
 
-  local sprite = signal_sprite(row.icon)
-  if sprite then
-    local ok = pcall(function()
-      row_flow.add({
-        type = "sprite",
-        name = GUI_PREFIX .. "icon_" .. index,
-        sprite = sprite,
-      }).style.size = 24
-    end)
-    if not ok then
-      row_flow.add({
-        type = "label",
-        name = GUI_PREFIX .. "icon_fallback_" .. index,
-        caption = " ",
-      }).style.width = 24
-    end
-  else
-    row_flow.add({
-      type = "label",
-      name = GUI_PREFIX .. "icon_spacer_" .. index,
-      caption = " ",
-    }).style.width = 24
-  end
-
-  local status_caption = row.active and { "speaker-alerts.status-active" }
-    or { "speaker-alerts.status-inactive" }
-  local status = row_flow.add({
+  local dot = row_flow.add({
     type = "label",
-    name = GUI_PREFIX .. "status_" .. index,
-    caption = status_caption,
-    style = row.active and "bold_label" or "label",
+    name = "dot",
+    caption = "●",
   })
-  status.style.width = 90
+  dot.style.width = 14
+  dot.style.font = "default-bold"
+
+  local icon = row_flow.add({
+    type = "sprite",
+    name = "icon",
+    sprite = "entity/programmable-speaker",
+  })
+  icon.style.size = ICON_SIZE
 
   local msg = row_flow.add({
     type = "label",
-    name = GUI_PREFIX .. "msg_" .. index,
-    caption = row.message,
+    name = "msg",
+    caption = "",
   })
-  msg.style.width = 260
-  msg.style.single_line = false
+  msg.style.width = 200
+  msg.style.single_line = true
 
-  local surf = row_flow.add({
+  local stock = row_flow.add({
     type = "label",
-    name = GUI_PREFIX .. "surf_" .. index,
-    caption = row.surface_label,
+    name = "stock",
+    caption = "",
   })
-  surf.style.width = 100
-
-  local pos_caption = string.format("[%d, %d]", math.floor(row.position.x), math.floor(row.position.y))
-  local pos = row_flow.add({
-    type = "label",
-    name = GUI_PREFIX .. "pos_" .. index,
-    caption = pos_caption,
-  })
-  pos.style.width = 90
-
-  local time_caption
-  if row.active and row.tick and row.tick > 0 then
-    time_caption = format_clock(row.tick)
-  else
-    time_caption = { "speaker-alerts.na" }
-  end
-  local time_label = row_flow.add({
-    type = "label",
-    name = GUI_PREFIX .. "time_" .. index,
-    caption = time_caption,
-  })
-  time_label.style.width = 70
-
-  local age_caption
-  if row.active and row.tick and row.tick > 0 then
-    local age_seconds = math.max(0, math.floor((game.tick - row.tick) / 60))
-    age_caption = { "speaker-alerts.age-format", tostring(age_seconds) }
-  else
-    age_caption = { "speaker-alerts.na" }
-  end
-  local age = row_flow.add({
-    type = "label",
-    name = GUI_PREFIX .. "age_" .. index,
-    caption = age_caption,
-  })
-  age.style.width = 60
+  stock.style.horizontally_stretchable = true
+  stock.style.minimal_width = 220
+  stock.style.single_line = true
 
   local goto_btn = row_flow.add({
     type = "button",
-    name = GUI_PREFIX .. "goto_" .. index,
+    name = "goto",
     caption = { "speaker-alerts.goto-button" },
-    style = "green_button",
-    tags = {
-      sa_action = "goto",
-      surface_index = row.surface_index,
-      x = row.position.x,
-      y = row.position.y,
-      unit_number = row.unit_number,
-    },
+    style = "tool_button",
+    mouse_button_filter = { "left" },
   })
-  goto_btn.style.minimal_width = 60
+  goto_btn.style.minimal_width = 40
+  goto_btn.style.maximal_height = 24
+  goto_btn.style.padding = 0
+
+  return row_flow
 end
 
-function mod.refresh_gui(player)
+local function update_row(row_flow, row)
+  local tip = row_tooltip(row)
+  row_flow.tooltip = tip
+
+  local dot = row_flow.dot
+  if row.active then
+    -- Red = triggered
+    dot.caption = "[color=1,0.25,0.2]●[/color]"
+    dot.tooltip = { "speaker-alerts.status-active" }
+  else
+    -- Green = idle
+    dot.caption = "[color=0.25,0.85,0.3]●[/color]"
+    dot.tooltip = { "speaker-alerts.status-inactive" }
+  end
+
+  set_icon_sprite(row_flow.icon, row.icon)
+  row_flow.icon.tooltip = tip
+
+  row_flow.msg.caption = row.message
+  row_flow.msg.tooltip = tip
+
+  row_flow.stock.caption = row.stock_caption or { "speaker-alerts.stock-na" }
+  row_flow.stock.tooltip = tip
+
+  local goto_btn = row_flow["goto"]
+  goto_btn.tags = {
+    sa_action = "goto",
+    surface_index = row.surface_index,
+    x = row.position.x,
+    y = row.position.y,
+    unit_number = row.unit_number,
+  }
+  goto_btn.tooltip = tip
+end
+
+local function rows_fingerprint(rows)
+  local parts = {}
+  for i = 1, #rows do
+    local r = rows[i]
+    parts[i] = string.format(
+      "%s:%s:%s:%s",
+      tostring(r.unit_number or 0),
+      r.active and "1" or "0",
+      r.stock_fp or "",
+      r.message_key or ""
+    )
+  end
+  return table.concat(parts, "|")
+end
+
+function mod.refresh_gui(player, force)
   if not player or not player.valid then
     return
   end
@@ -397,35 +598,14 @@ function mod.refresh_gui(player)
     return
   end
 
-  list.clear()
-
-  local header = list.add({
-    type = "flow",
-    name = GUI_PREFIX .. "header",
-    direction = "horizontal",
-  })
-  header.style.horizontal_spacing = 8
-
-  local function header_label(name, caption, width)
-    local label = header.add({
-      type = "label",
-      name = name,
-      caption = caption,
-      style = "bold_label",
-    })
-    label.style.width = width
-  end
-
-  header_label(GUI_PREFIX .. "h_icon", " ", 24)
-  header_label(GUI_PREFIX .. "h_status", { "speaker-alerts.column-status" }, 90)
-  header_label(GUI_PREFIX .. "h_msg", { "speaker-alerts.column-message" }, 260)
-  header_label(GUI_PREFIX .. "h_surf", { "speaker-alerts.column-surface" }, 100)
-  header_label(GUI_PREFIX .. "h_pos", { "speaker-alerts.column-position" }, 90)
-  header_label(GUI_PREFIX .. "h_time", { "speaker-alerts.column-time" }, 70)
-  header_label(GUI_PREFIX .. "h_age", { "speaker-alerts.column-age" }, 60)
-  header_label(GUI_PREFIX .. "h_goto", { "speaker-alerts.column-goto" }, 60)
-
   local rows = mod.collect_alerts(player)
+  local fingerprint = rows_fingerprint(rows)
+  ensure_storage()
+  if not force and storage.gui_fingerprint[player.index] == fingerprint then
+    return
+  end
+  storage.gui_fingerprint[player.index] = fingerprint
+
   local active_count = 0
   for _, row in ipairs(rows) do
     if row.active then
@@ -442,17 +622,42 @@ function mod.refresh_gui(player)
     }
   end
 
+  local empty = list[GUI_PREFIX .. "empty"]
   if #rows == 0 then
-    list.add({
-      type = "label",
-      name = GUI_PREFIX .. "empty",
-      caption = { "speaker-alerts.empty" },
-    })
-  else
-    for i, row in ipairs(rows) do
-      build_row(list, player, row, i)
+    if not empty or not empty.valid then
+      list.add({
+        type = "label",
+        name = GUI_PREFIX .. "empty",
+        caption = { "speaker-alerts.empty" },
+      })
+    else
+      empty.visible = true
+    end
+  elseif empty and empty.valid then
+    empty.visible = false
+  end
+
+  local prev_count = storage.gui_row_count[player.index] or 0
+  local n = #rows
+
+  for i = 1, n do
+    local row_name = GUI_PREFIX .. "row_" .. i
+    local row_flow = list[row_name]
+    if not row_flow or not row_flow.valid then
+      row_flow = create_row(list, i)
+    end
+    row_flow.visible = true
+    update_row(row_flow, rows[i])
+  end
+
+  for i = n + 1, prev_count do
+    local row_flow = list[GUI_PREFIX .. "row_" .. i]
+    if row_flow and row_flow.valid then
+      row_flow.visible = false
     end
   end
+
+  storage.gui_row_count[player.index] = math.max(prev_count, n)
 end
 
 function mod.open_gui(player)
@@ -474,6 +679,7 @@ function mod.open_gui(player)
     direction = "horizontal",
   })
   title_flow.drag_target = root
+  title_flow.style.horizontal_spacing = 4
 
   title_flow.add({
     type = "label",
@@ -489,9 +695,9 @@ function mod.open_gui(player)
     style = "draggable_space_header",
     ignored_by_interaction = true,
   })
-  drag.style.height = 24
+  drag.style.height = 20
   drag.style.horizontally_stretchable = true
-  drag.style.right_margin = 4
+  drag.style.right_margin = 2
 
   title_flow.add({
     type = "sprite-button",
@@ -521,36 +727,37 @@ function mod.open_gui(player)
     direction = "vertical",
     style = "inside_shallow_frame_with_padding",
   })
+  frame.style.padding = 4
 
-  frame.add({
+  local count = frame.add({
     type = "label",
     name = GUI_COUNT,
     caption = { "speaker-alerts.count", "0", "0" },
-    style = "heading_2_label",
+    style = "caption_label",
   })
+  count.style.bottom_margin = 2
 
   local list = frame.add({
     type = "scroll-pane",
     name = GUI_LIST,
     direction = "vertical",
+    horizontal_scroll_policy = "never",
+    vertical_scroll_policy = "auto-and-reserve-space",
   })
-  list.style.maximal_height = 420
-  list.style.minimal_width = 860
-
-  frame.add({
-    type = "label",
-    name = GUI_PREFIX .. "hint",
-    caption = { "speaker-alerts.hint" },
-  })
+  list.style.maximal_height = 560
+  list.style.minimal_width = 640
+  list.style.maximal_width = 720
+  list.style.padding = 2
 
   player.opened = root
   ensure_storage()
   storage.gui_open[player.index] = true
+  storage.gui_fingerprint[player.index] = nil
   if player.is_shortcut_available(SHORTCUT_NAME) then
     player.set_shortcut_toggled(SHORTCUT_NAME, true)
   end
 
-  mod.refresh_gui(player)
+  mod.refresh_gui(player, true)
 end
 
 function mod.toggle_gui(player)
@@ -581,17 +788,6 @@ local function goto_alert(player, tags)
     if entity and entity.valid then
       position = entity.position
       surface = entity.surface
-    else
-      for _, found in pairs(surface.find_entities_filtered({
-        type = "programmable-speaker",
-        position = position,
-        radius = 1,
-      })) do
-        if found.valid and found.unit_number == tags.unit_number then
-          position = found.position
-          break
-        end
-      end
     end
   end
 
@@ -620,7 +816,7 @@ local function on_gui_click(event)
   if tags.sa_action == "close" then
     destroy_gui(player)
   elseif tags.sa_action == "refresh" then
-    mod.refresh_gui(player)
+    mod.refresh_gui(player, true)
   elseif tags.sa_action == "goto" then
     goto_alert(player, tags)
   end
@@ -635,7 +831,7 @@ local function on_gui_closed(event)
       if player and player.valid then
         local root = player.gui.screen[GUI_ROOT]
         if root and root.valid then
-          mod.refresh_gui(player)
+          mod.refresh_gui(player, true)
         end
       end
     end
@@ -683,7 +879,7 @@ local function on_nth_tick(_event)
       if player and player.valid then
         local root = player.gui.screen[GUI_ROOT]
         if root and root.valid then
-          mod.refresh_gui(player)
+          mod.refresh_gui(player, false)
         else
           storage.gui_open[player_index] = nil
         end
@@ -695,6 +891,8 @@ end
 local function on_player_removed(event)
   ensure_storage()
   storage.gui_open[event.player_index] = nil
+  storage.gui_fingerprint[event.player_index] = nil
+  storage.gui_row_count[event.player_index] = nil
 end
 
 local function entity_from_created(event)
@@ -702,8 +900,7 @@ local function entity_from_created(event)
 end
 
 local function on_speaker_created(event)
-  local entity = entity_from_created(event)
-  register_speaker(entity)
+  register_speaker(entity_from_created(event))
 end
 
 local function on_speaker_removed(event)
@@ -715,10 +912,6 @@ local function on_settings_pasted(event)
   if is_programmable_speaker(entity) then
     register_speaker(entity)
   end
-end
-
-local function on_surface_created(_event)
-  -- New surface: no speakers yet; registry stays valid.
 end
 
 local function on_surface_deleted(event)
@@ -776,5 +969,4 @@ for _, ev in ipairs(removed_events) do
 end
 
 script.on_event(defines.events.on_entity_settings_pasted, on_settings_pasted)
-script.on_event(defines.events.on_surface_created, on_surface_created)
 script.on_event(defines.events.on_surface_deleted, on_surface_deleted)
