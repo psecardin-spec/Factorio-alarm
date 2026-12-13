@@ -1,11 +1,11 @@
 {
   "name": "speaker-alerts",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "title": "Speaker Alerts",
   "author": "Factorio Project",
   "contact": "",
   "homepage": "",
-  "description": "Ouvre une fenêtre listant les alertes actives des haut-parleurs programmables. Toggleable window listing active programmable speaker alerts (Factorio 2.1).",
+  "description": "Liste tous les haut-parleurs programmables configurés en alerte (actifs et inactifs). Lists all programmable speakers configured as alerts, active or inactive (Factorio 2.1).",
   "factorio_version": "2.1",
   "dependencies": ["base >= 2.1.0"]
 }

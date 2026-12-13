@@ -1,6 +1,7 @@
 --[[
-  Speaker Alerts — lists active programmable-speaker custom alerts.
-  Factorio 2.0 Lua API only.
+  Speaker Alerts — lists every programmable speaker configured as an alert
+  source (show_alert), with active vs inactive status.
+  Factorio 2.1 Lua API.
 ]]
 
 local mod = {}
@@ -16,6 +17,8 @@ local INPUT_NAME = "speaker-alerts-toggle"
 
 local function ensure_storage()
   storage.gui_open = storage.gui_open or {}
+  --- @type table<uint, { surface_index: uint }>
+  storage.speakers = storage.speakers or {}
 end
 
 local function format_clock(tick)
@@ -34,7 +37,6 @@ local function signal_sprite(signal)
   if signal_type == "virtual" then
     return "virtual-signal/" .. signal.name
   end
-  -- item, fluid, entity, recipe, etc. use "type/name"
   return signal_type .. "/" .. signal.name
 end
 
@@ -46,13 +48,68 @@ local function surface_name(surface_index)
   return tostring(surface_index)
 end
 
---- Collect speaker-only custom alerts for one player.
+local function is_programmable_speaker(entity)
+  return entity and entity.valid and entity.type == "programmable-speaker"
+end
+
+--- Configured as alert source when Show alert is checked.
+local function alert_params_of(entity)
+  if not is_programmable_speaker(entity) then
+    return nil
+  end
+  local ok, params = pcall(function()
+    return entity.alert_parameters
+  end)
+  if not ok then
+    return nil
+  end
+  return params
+end
+
+local function is_alert_configured(entity)
+  local params = alert_params_of(entity)
+  return params ~= nil and params.show_alert == true
+end
+
+local function register_speaker(entity)
+  if not is_programmable_speaker(entity) then
+    return
+  end
+  ensure_storage()
+  storage.speakers[entity.unit_number] = {
+    surface_index = entity.surface.index,
+  }
+end
+
+local function unregister_entity(entity)
+  if not entity or not entity.unit_number then
+    return
+  end
+  ensure_storage()
+  storage.speakers[entity.unit_number] = nil
+end
+
+local function scan_all_speakers()
+  ensure_storage()
+  storage.speakers = {}
+  for _, surface in pairs(game.surfaces) do
+    if surface.valid then
+      for _, entity in pairs(surface.find_entities_filtered({ type = "programmable-speaker" })) do
+        register_speaker(entity)
+      end
+    end
+  end
+end
+
+--- Active custom alerts keyed by speaker unit_number (and orphaned by position).
 --- @param player LuaPlayer
---- @return table[] rows
-function mod.collect_alerts(player)
-  local rows = {}
+--- @return table<uint, table>, table[]
+local function collect_active_alerts(player)
+  local by_unit = {}
+  local orphans = {}
+
   if not player or not player.valid then
-    return rows
+    return by_unit, orphans
   end
 
   local by_surface = player.get_alerts({
@@ -67,9 +124,10 @@ function mod.collect_alerts(player)
           local target = alert.target
           local is_speaker = true
           if target and target.valid then
-            is_speaker = (target.name == "programmable-speaker")
+            is_speaker = (target.type == "programmable-speaker")
           elseif alert.prototype then
-            is_speaker = (alert.prototype.name == "programmable-speaker")
+            is_speaker = (alert.prototype.name == "programmable-speaker"
+              or (alert.prototype.type == "programmable-speaker"))
           end
 
           if is_speaker then
@@ -84,7 +142,7 @@ function mod.collect_alerts(player)
               message = { "speaker-alerts.no-message" }
             end
 
-            rows[#rows + 1] = {
+            local entry = {
               tick = alert.tick or 0,
               message = message,
               icon = alert.icon,
@@ -92,15 +150,97 @@ function mod.collect_alerts(player)
               surface_index = surface_index,
               surface_label = surface_name(surface_index),
               unit_number = (target and target.valid and target.unit_number) or nil,
+              active = true,
             }
+
+            if entry.unit_number then
+              by_unit[entry.unit_number] = entry
+            else
+              orphans[#orphans + 1] = entry
+            end
           end
         end
       end
     end
   end
 
+  return by_unit, orphans
+end
+
+--- All configured alert speakers + active status.
+--- @param player LuaPlayer
+--- @return table[] rows
+function mod.collect_alerts(player)
+  local rows = {}
+  if not player or not player.valid then
+    return rows
+  end
+
+  ensure_storage()
+  if not next(storage.speakers) then
+    scan_all_speakers()
+  end
+
+  local active_by_unit, active_orphans = collect_active_alerts(player)
+  local seen = {}
+
+  for unit_number, meta in pairs(storage.speakers) do
+    local entity = game.get_entity_by_unit_number(unit_number)
+    if not entity or not entity.valid then
+      storage.speakers[unit_number] = nil
+    else
+      local params = alert_params_of(entity)
+      if params and params.show_alert then
+        seen[unit_number] = true
+        local active_entry = active_by_unit[unit_number]
+        local message = params.alert_message
+        if message == nil or message == "" then
+          if active_entry and active_entry.message then
+            message = active_entry.message
+          else
+            message = { "speaker-alerts.no-message" }
+          end
+        end
+
+        local icon = params.icon_signal_id
+        if (not icon or not icon.name) and active_entry then
+          icon = active_entry.icon
+        end
+
+        rows[#rows + 1] = {
+          tick = active_entry and active_entry.tick or 0,
+          message = message,
+          icon = icon,
+          position = entity.position,
+          surface_index = entity.surface.index,
+          surface_label = surface_name(entity.surface.index),
+          unit_number = unit_number,
+          active = active_entry ~= nil,
+        }
+      end
+    end
+  end
+
+  -- Active alerts whose entity was not in the registry (e.g. just before scan).
+  for unit_number, entry in pairs(active_by_unit) do
+    if not seen[unit_number] then
+      rows[#rows + 1] = entry
+      local entity = game.get_entity_by_unit_number(unit_number)
+      if entity and entity.valid then
+        register_speaker(entity)
+      end
+    end
+  end
+
+  for _, entry in ipairs(active_orphans) do
+    rows[#rows + 1] = entry
+  end
+
   table.sort(rows, function(a, b)
-    if a.tick ~= b.tick then
+    if a.active ~= b.active then
+      return a.active
+    end
+    if a.active and b.active and a.tick ~= b.tick then
       return a.tick > b.tick
     end
     if a.surface_index ~= b.surface_index then
@@ -163,12 +303,22 @@ local function build_row(list, player, row, index)
     }).style.width = 24
   end
 
+  local status_caption = row.active and { "speaker-alerts.status-active" }
+    or { "speaker-alerts.status-inactive" }
+  local status = row_flow.add({
+    type = "label",
+    name = GUI_PREFIX .. "status_" .. index,
+    caption = status_caption,
+    style = row.active and "bold_label" or "label",
+  })
+  status.style.width = 90
+
   local msg = row_flow.add({
     type = "label",
     name = GUI_PREFIX .. "msg_" .. index,
     caption = row.message,
   })
-  msg.style.width = 280
+  msg.style.width = 260
   msg.style.single_line = false
 
   local surf = row_flow.add({
@@ -186,18 +336,30 @@ local function build_row(list, player, row, index)
   })
   pos.style.width = 90
 
+  local time_caption
+  if row.active and row.tick and row.tick > 0 then
+    time_caption = format_clock(row.tick)
+  else
+    time_caption = { "speaker-alerts.na" }
+  end
   local time_label = row_flow.add({
     type = "label",
     name = GUI_PREFIX .. "time_" .. index,
-    caption = format_clock(row.tick),
+    caption = time_caption,
   })
   time_label.style.width = 70
 
-  local age_seconds = math.max(0, math.floor((game.tick - row.tick) / 60))
+  local age_caption
+  if row.active and row.tick and row.tick > 0 then
+    local age_seconds = math.max(0, math.floor((game.tick - row.tick) / 60))
+    age_caption = { "speaker-alerts.age-format", tostring(age_seconds) }
+  else
+    age_caption = { "speaker-alerts.na" }
+  end
   local age = row_flow.add({
     type = "label",
     name = GUI_PREFIX .. "age_" .. index,
-    caption = { "speaker-alerts.age-format", tostring(age_seconds) },
+    caption = age_caption,
   })
   age.style.width = 60
 
@@ -255,7 +417,8 @@ function mod.refresh_gui(player)
   end
 
   header_label(GUI_PREFIX .. "h_icon", " ", 24)
-  header_label(GUI_PREFIX .. "h_msg", { "speaker-alerts.column-message" }, 280)
+  header_label(GUI_PREFIX .. "h_status", { "speaker-alerts.column-status" }, 90)
+  header_label(GUI_PREFIX .. "h_msg", { "speaker-alerts.column-message" }, 260)
   header_label(GUI_PREFIX .. "h_surf", { "speaker-alerts.column-surface" }, 100)
   header_label(GUI_PREFIX .. "h_pos", { "speaker-alerts.column-position" }, 90)
   header_label(GUI_PREFIX .. "h_time", { "speaker-alerts.column-time" }, 70)
@@ -263,9 +426,20 @@ function mod.refresh_gui(player)
   header_label(GUI_PREFIX .. "h_goto", { "speaker-alerts.column-goto" }, 60)
 
   local rows = mod.collect_alerts(player)
+  local active_count = 0
+  for _, row in ipairs(rows) do
+    if row.active then
+      active_count = active_count + 1
+    end
+  end
+
   local count_label = frame[GUI_COUNT]
   if count_label and count_label.valid then
-    count_label.caption = { "speaker-alerts.count", tostring(#rows) }
+    count_label.caption = {
+      "speaker-alerts.count",
+      tostring(#rows),
+      tostring(active_count),
+    }
   end
 
   if #rows == 0 then
@@ -301,7 +475,7 @@ function mod.open_gui(player)
   })
   title_flow.drag_target = root
 
-  local title = title_flow.add({
+  title_flow.add({
     type = "label",
     name = GUI_PREFIX .. "title",
     caption = { "speaker-alerts.window-title" },
@@ -351,7 +525,7 @@ function mod.open_gui(player)
   frame.add({
     type = "label",
     name = GUI_COUNT,
-    caption = { "speaker-alerts.count", "0" },
+    caption = { "speaker-alerts.count", "0", "0" },
     style = "heading_2_label",
   })
 
@@ -361,7 +535,7 @@ function mod.open_gui(player)
     direction = "vertical",
   })
   list.style.maximal_height = 420
-  list.style.minimal_width = 760
+  list.style.minimal_width = 860
 
   frame.add({
     type = "label",
@@ -402,16 +576,21 @@ local function goto_alert(player, tags)
 
   local position = { x = tags.x, y = tags.y }
 
-  -- Prefer centering on a still-valid speaker entity when possible.
   if tags.unit_number then
-    for _, entity in pairs(surface.find_entities_filtered({
-      name = "programmable-speaker",
-      position = position,
-      radius = 1,
-    })) do
-      if entity.valid and entity.unit_number == tags.unit_number then
-        position = entity.position
-        break
+    local entity = game.get_entity_by_unit_number(tags.unit_number)
+    if entity and entity.valid then
+      position = entity.position
+      surface = entity.surface
+    else
+      for _, found in pairs(surface.find_entities_filtered({
+        type = "programmable-speaker",
+        position = position,
+        radius = 1,
+      })) do
+        if found.valid and found.unit_number == tags.unit_number then
+          position = found.position
+          break
+        end
       end
     end
   end
@@ -448,6 +627,21 @@ local function on_gui_click(event)
 end
 
 local function on_gui_closed(event)
+  if event.gui_type == defines.gui_type.entity then
+    local entity = event.entity
+    if is_programmable_speaker(entity) then
+      register_speaker(entity)
+      local player = game.get_player(event.player_index)
+      if player and player.valid then
+        local root = player.gui.screen[GUI_ROOT]
+        if root and root.valid then
+          mod.refresh_gui(player)
+        end
+      end
+    end
+    return
+  end
+
   if event.gui_type ~= defines.gui_type.custom then
     return
   end
@@ -503,12 +697,48 @@ local function on_player_removed(event)
   storage.gui_open[event.player_index] = nil
 end
 
+local function entity_from_created(event)
+  return event.entity or event.destination
+end
+
+local function on_speaker_created(event)
+  local entity = entity_from_created(event)
+  register_speaker(entity)
+end
+
+local function on_speaker_removed(event)
+  unregister_entity(event.entity)
+end
+
+local function on_settings_pasted(event)
+  local entity = event.destination
+  if is_programmable_speaker(entity) then
+    register_speaker(entity)
+  end
+end
+
+local function on_surface_created(_event)
+  -- New surface: no speakers yet; registry stays valid.
+end
+
+local function on_surface_deleted(event)
+  ensure_storage()
+  local surface_index = event.surface_index
+  for unit_number, meta in pairs(storage.speakers) do
+    if meta.surface_index == surface_index then
+      storage.speakers[unit_number] = nil
+    end
+  end
+end
+
 script.on_init(function()
   ensure_storage()
+  scan_all_speakers()
 end)
 
 script.on_configuration_changed(function()
   ensure_storage()
+  scan_all_speakers()
 end)
 
 script.on_event(INPUT_NAME, on_toggle)
@@ -517,3 +747,34 @@ script.on_event(defines.events.on_gui_click, on_gui_click)
 script.on_event(defines.events.on_gui_closed, on_gui_closed)
 script.on_event(defines.events.on_player_removed, on_player_removed)
 script.on_nth_tick(REFRESH_NTH_TICK, on_nth_tick)
+
+local created_events = {
+  defines.events.on_built_entity,
+  defines.events.on_robot_built_entity,
+  defines.events.script_raised_built,
+  defines.events.script_raised_revive,
+  defines.events.on_entity_cloned,
+}
+if defines.events.on_space_platform_built_entity then
+  created_events[#created_events + 1] = defines.events.on_space_platform_built_entity
+end
+for _, ev in ipairs(created_events) do
+  script.on_event(ev, on_speaker_created)
+end
+
+local removed_events = {
+  defines.events.on_player_mined_entity,
+  defines.events.on_robot_mined_entity,
+  defines.events.on_entity_died,
+  defines.events.script_raised_destroy,
+}
+if defines.events.on_space_platform_mined_entity then
+  removed_events[#removed_events + 1] = defines.events.on_space_platform_mined_entity
+end
+for _, ev in ipairs(removed_events) do
+  script.on_event(ev, on_speaker_removed)
+end
+
+script.on_event(defines.events.on_entity_settings_pasted, on_settings_pasted)
+script.on_event(defines.events.on_surface_created, on_surface_created)
+script.on_event(defines.events.on_surface_deleted, on_surface_deleted)
