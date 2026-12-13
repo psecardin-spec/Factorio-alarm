@@ -12,6 +12,8 @@ Mod Factorio **2.1** — fenêtre **compacte** listant **tous** les haut-parleur
 
 Surface / heure / âge : dans l’infobulle de la ligne.
 
+La fenêtre est **épinglable** (pas via `player.opened`) : ouvrir une alerte vanilla, la carte ou une entité ne la ferme pas. Fermeture via **X** ou le raccourci.
+
 ## Installation
 
 Copiez le dossier `speaker-alerts` dans `~/Library/Application Support/factorio/mods` (macOS), activez le mod, rechargez.

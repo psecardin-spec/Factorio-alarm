@@ -22,6 +22,7 @@ local function ensure_storage()
   storage.speakers = storage.speakers or {}
   storage.gui_fingerprint = storage.gui_fingerprint or {}
   storage.gui_row_count = storage.gui_row_count or {}
+  storage.scan_tick = storage.scan_tick or 0
 end
 
 local function format_clock(tick)
@@ -343,6 +344,46 @@ local function row_tooltip(row)
   }
 end
 
+local function build_row_data(entity, unit_number, active_entry)
+  local params = alert_params_of(entity)
+  local show_alert = params and params.show_alert and true or false
+  -- Always keep currently firing alerts visible even if params read is flaky.
+  if not show_alert and not active_entry then
+    return nil
+  end
+
+  local message
+  if params and params.alert_message ~= nil and params.alert_message ~= "" then
+    message = params.alert_message
+  elseif active_entry and active_entry.message then
+    message = active_entry.message
+  else
+    message = { "speaker-alerts.no-message" }
+  end
+
+  local icon = params and params.icon_signal_id or nil
+  if (not icon or not icon.name) and active_entry then
+    icon = active_entry.icon
+  end
+
+  local stock_caption, stock_fp, fulfilled = stock_info_from_entity(entity)
+  local active = (active_entry ~= nil) or (fulfilled == true)
+
+  return {
+    tick = active_entry and active_entry.tick or 0,
+    message = message,
+    message_key = (type(message) == "string") and message or "",
+    icon = icon,
+    position = entity.position,
+    surface_index = entity.surface.index,
+    surface_label = surface_name(entity.surface.index),
+    unit_number = unit_number,
+    active = active,
+    stock_caption = stock_caption,
+    stock_fp = stock_fp,
+  }
+end
+
 function mod.collect_alerts(player)
   local rows = {}
   if not player or not player.valid then
@@ -350,8 +391,10 @@ function mod.collect_alerts(player)
   end
 
   ensure_storage()
-  if not next(storage.speakers) then
+  -- Heal registry: empty, or periodically while the window is used.
+  if (not next(storage.speakers)) or (game.tick - (storage.scan_tick or 0) > 600) then
     scan_all_speakers()
+    storage.scan_tick = game.tick
   end
 
   local active_by_unit, active_orphans = collect_active_alerts(player)
@@ -362,53 +405,34 @@ function mod.collect_alerts(player)
     if not entity or not entity.valid then
       storage.speakers[unit_number] = nil
     else
-      local params = alert_params_of(entity)
-      if params and params.show_alert then
+      local ok, row = pcall(build_row_data, entity, unit_number, active_by_unit[unit_number])
+      if ok and row then
         seen[unit_number] = true
-        local active_entry = active_by_unit[unit_number]
-        local message = params.alert_message
-        if message == nil or message == "" then
-          if active_entry and active_entry.message then
-            message = active_entry.message
-          else
-            message = { "speaker-alerts.no-message" }
-          end
-        end
-
-        local icon = params.icon_signal_id
-        if (not icon or not icon.name) and active_entry then
-          icon = active_entry.icon
-        end
-
-        local stock_caption, stock_fp, fulfilled = stock_info_from_entity(entity)
-        local active = (active_entry ~= nil) or (fulfilled == true)
-
-        rows[#rows + 1] = {
-          tick = active_entry and active_entry.tick or 0,
-          message = message,
-          message_key = (type(message) == "string") and message or "",
-          icon = icon,
-          position = entity.position,
-          surface_index = entity.surface.index,
-          surface_label = surface_name(entity.surface.index),
-          unit_number = unit_number,
-          active = active,
-          stock_caption = stock_caption,
-          stock_fp = stock_fp,
-        }
+        rows[#rows + 1] = row
       end
     end
   end
 
   for unit_number, entry in pairs(active_by_unit) do
     if not seen[unit_number] then
-      entry.stock_caption = { "speaker-alerts.stock-na" }
-      entry.stock_fp = "na"
-      entry.message_key = (type(entry.message) == "string") and entry.message or ""
-      rows[#rows + 1] = entry
       local entity = game.get_entity_by_unit_number(unit_number)
       if entity and entity.valid then
         register_speaker(entity)
+        local ok, row = pcall(build_row_data, entity, unit_number, entry)
+        if ok and row then
+          seen[unit_number] = true
+          rows[#rows + 1] = row
+        else
+          entry.stock_caption = { "speaker-alerts.stock-na" }
+          entry.stock_fp = "na"
+          entry.message_key = (type(entry.message) == "string") and entry.message or ""
+          rows[#rows + 1] = entry
+        end
+      else
+        entry.stock_caption = { "speaker-alerts.stock-na" }
+        entry.stock_fp = "na"
+        entry.message_key = (type(entry.message) == "string") and entry.message or ""
+        rows[#rows + 1] = entry
       end
     end
   end
@@ -447,9 +471,13 @@ end
 local function destroy_gui(player)
   local root = player.gui.screen[GUI_ROOT]
   if root and root.valid then
-    if player.opened == root then
-      player.opened = nil
-    end
+    -- Never use player.opened for this window (pin-able). Only clear if we
+    -- somehow became the opened GUI.
+    pcall(function()
+      if player.opened == root then
+        player.opened = nil
+      end
+    end)
     root.destroy()
   end
   ensure_storage()
@@ -647,7 +675,11 @@ function mod.refresh_gui(player, force)
       row_flow = create_row(list, i)
     end
     row_flow.visible = true
-    update_row(row_flow, rows[i])
+    local ok_update = pcall(update_row, row_flow, rows[i])
+    if not ok_update then
+      -- Keep the row slot visible even if one field fails to bind.
+      row_flow.visible = true
+    end
   end
 
   for i = n + 1, prev_count do
@@ -749,10 +781,13 @@ function mod.open_gui(player)
   list.style.maximal_width = 720
   list.style.padding = 2
 
-  player.opened = root
+  -- Pin-able: do NOT set player.opened. That would destroy this frame when
+  -- the player opens vanilla alerts, map remote view, or entity GUIs.
   ensure_storage()
   storage.gui_open[player.index] = true
   storage.gui_fingerprint[player.index] = nil
+  scan_all_speakers()
+  storage.scan_tick = game.tick
   if player.is_shortcut_available(SHORTCUT_NAME) then
     player.set_shortcut_toggled(SHORTCUT_NAME, true)
   end
@@ -823,6 +858,7 @@ local function on_gui_click(event)
 end
 
 local function on_gui_closed(event)
+  -- Refresh when a speaker entity GUI closes (settings may have changed).
   if event.gui_type == defines.gui_type.entity then
     local entity = event.entity
     if is_programmable_speaker(entity) then
@@ -838,19 +874,31 @@ local function on_gui_closed(event)
     return
   end
 
+  -- Pin-able window: ignore unrelated GUI close events. Only the close
+  -- button / toggle call destroy_gui. If our frame was already destroyed
+  -- externally, just sync storage flags.
   if event.gui_type ~= defines.gui_type.custom then
     return
   end
   local element = event.element
-  if not element or not element.valid then
-    return
-  end
-  if element.name ~= GUI_ROOT then
+  if not element or not element.valid or element.name ~= GUI_ROOT then
     return
   end
   local player = game.get_player(event.player_index)
-  if player then
-    destroy_gui(player)
+  if not player then
+    return
+  end
+  local root = player.gui.screen[GUI_ROOT]
+  if root and root.valid then
+    -- Frame still present: keep it open (do not destroy).
+    return
+  end
+  ensure_storage()
+  storage.gui_open[player.index] = nil
+  storage.gui_fingerprint[player.index] = nil
+  storage.gui_row_count[player.index] = nil
+  if player.is_shortcut_available(SHORTCUT_NAME) then
+    player.set_shortcut_toggled(SHORTCUT_NAME, false)
   end
 end
 
