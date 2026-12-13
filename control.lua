@@ -17,7 +17,7 @@ local INPUT_NAME = "speaker-alerts-toggle"
 local ROW_HEIGHT = 28
 local ICON_SIZE = 20
 local MSG_WIDTH = 250
-local GUI_LAYOUT_VERSION = 3
+local GUI_LAYOUT_VERSION = 4
 
 local function ensure_storage()
   storage.gui_open = storage.gui_open or {}
@@ -160,38 +160,69 @@ local function unregister_entity(entity)
   storage.speakers[entity.unit_number] = nil
 end
 
-local function scan_surface_speakers(surface)
-  if not surface or not surface.valid then
-    return
-  end
-  local found = surface.find_entities_filtered({ type = "programmable-speaker" })
-  if not found or #found == 0 then
-    found = surface.find_entities_filtered({ name = "programmable-speaker" })
-  end
-  for _, entity in pairs(found) do
-    register_speaker(entity)
-  end
-end
-
 local function scan_all_speakers()
   ensure_storage()
   storage.speakers = {}
   for _, surface in pairs(game.surfaces) do
-    scan_surface_speakers(surface)
+    if surface.valid then
+      for _, entity in pairs(surface.find_entities_filtered({ type = "programmable-speaker" })) do
+        register_speaker(entity)
+      end
+      for _, entity in pairs(surface.find_entities_filtered({ name = "programmable-speaker" })) do
+        register_speaker(entity)
+      end
+    end
   end
   storage.scan_tick = game.tick
 end
 
-local function resolve_speaker(unit_number, hint_entity)
-  if hint_entity and hint_entity.valid and is_programmable_speaker(hint_entity) then
-    return hint_entity
+--- Collect every programmable-speaker entity on every surface (local list, no registry).
+local function find_all_speaker_entities(verbose)
+  local entities = {}
+  local seen = {}
+  local total = 0
+  for surface_name, surface in pairs(game.surfaces) do
+    if surface.valid then
+      local before = #entities
+      local batches = {
+        surface.find_entities_filtered({ type = "programmable-speaker" }),
+        surface.find_entities_filtered({ name = "programmable-speaker" }),
+      }
+      for b = 1, #batches do
+        local batch = batches[b]
+        for _, entity in pairs(batch) do
+          total = total + 1
+          if entity and entity.valid and entity.unit_number and not seen[entity.unit_number] then
+            if entity.type == "programmable-speaker" then
+              seen[entity.unit_number] = true
+              entities[#entities + 1] = entity
+            end
+          end
+        end
+      end
+      if verbose then
+        log(string.format(
+          "[speaker-alerts] surface=%s added=%d unique_total=%d",
+          tostring(surface_name),
+          #entities - before,
+          #entities
+        ))
+      end
+    end
   end
-  ensure_storage()
-  local entity = storage.speakers[unit_number]
-  if entity and entity.valid then
-    return entity
+  if verbose then
+    log(string.format("[speaker-alerts] find_all raw_hits=%d unique_speakers=%d", total, #entities))
   end
-  return nil
+  return entities
+end
+
+local function is_show_alert_enabled(params)
+  if not params then
+    return false
+  end
+  local v = params.show_alert
+  -- Be tolerant: API should be boolean, but never drop on odd truthy values.
+  return v == true or v == 1
 end
 
 --- Sum first_signal across red+green (what the speaker effectively sees).
@@ -374,31 +405,15 @@ end
 
 local function row_tooltip(row)
   local stock = row.stock_caption or { "speaker-alerts.stock-na" }
-  local surface = row.surface_label or "?"
-  local pos = string.format("%d, %d", math.floor(row.position.x), math.floor(row.position.y))
-  if row.active and row.tick and row.tick > 0 then
-    local age_seconds = math.max(0, math.floor((game.tick - row.tick) / 60))
-    return {
-      "speaker-alerts.row-tooltip-active",
-      stock,
-      surface,
-      pos,
-      format_clock(row.tick),
-      tostring(age_seconds),
-    }
-  end
-  return {
-    "speaker-alerts.row-tooltip",
-    stock,
-    surface,
-    pos,
-  }
+  local status = row.active and { "speaker-alerts.status-active" }
+    or { "speaker-alerts.status-inactive" }
+  -- Stock/threshold/% only (+ status). No surface / coordinates.
+  return { "", status, "\n", stock }
 end
 
-local function build_row_data(entity, unit_number, active_entry)
-  local params = alert_params_of(entity)
-  local show_alert = params ~= nil and params.show_alert == true
-  -- Always keep currently firing alerts visible even if params read is flaky.
+local function build_row_data(entity, unit_number, active_entry, params)
+  params = params or alert_params_of(entity)
+  local show_alert = is_show_alert_enabled(params)
   if not show_alert and not active_entry then
     return nil
   end
@@ -429,53 +444,74 @@ local function build_row_data(entity, unit_number, active_entry)
   }
 end
 
-function mod.collect_alerts(player)
+function mod.collect_alerts(player, verbose)
   local rows = {}
   if not player or not player.valid then
     return rows
   end
 
-  ensure_storage()
-  -- Always rebuild registry from surfaces while the GUI is used.
-  -- Avoids stale refs and never mutates storage.speakers during pairs().
-  scan_all_speakers()
-
   local active_by_unit, active_orphans = collect_active_alerts(player)
+  local speakers = find_all_speaker_entities(verbose)
   local seen = {}
+  local skipped_no_alert = 0
+  local skipped_err = 0
+  local skipped_invalid = 0
 
-  -- Snapshot keys first — never nil entries while iterating pairs().
-  local unit_numbers = {}
-  for unit_number, _ in pairs(storage.speakers) do
-    unit_numbers[#unit_numbers + 1] = unit_number
-  end
-
-  for i = 1, #unit_numbers do
-    local unit_number = unit_numbers[i]
-    local entity = storage.speakers[unit_number]
+  -- Direct list from surfaces — do not use storage.speakers for filtering.
+  for i = 1, #speakers do
+    local entity = speakers[i]
     if not entity or not entity.valid then
-      storage.speakers[unit_number] = nil
+      skipped_invalid = skipped_invalid + 1
     else
-      local ok, row = pcall(build_row_data, entity, unit_number, active_by_unit[unit_number])
-      if ok and row then
-        seen[unit_number] = true
-        rows[#rows + 1] = row
-      elseif not ok then
-        local params = alert_params_of(entity)
-        if (params and params.show_alert == true) or active_by_unit[unit_number] then
+      local unit_number = entity.unit_number
+      register_speaker(entity) -- keep optional cache for Aller
+      local params = alert_params_of(entity)
+      local active_entry = active_by_unit[unit_number]
+      local show_alert = is_show_alert_enabled(params)
+
+      if not show_alert and not active_entry then
+        skipped_no_alert = skipped_no_alert + 1
+        if verbose then
+          log(string.format(
+            "[speaker-alerts] skip unit=%s show_alert=%s msg=%s pos=[%.0f,%.0f]",
+            tostring(unit_number),
+            tostring(params and params.show_alert),
+            tostring(params and params.alert_message or ""),
+            entity.position.x,
+            entity.position.y
+          ))
+        end
+      else
+        local ok, row = pcall(build_row_data, entity, unit_number, active_entry, params)
+        if ok and row then
           seen[unit_number] = true
-          rows[#rows + 1] = {
-            tick = 0,
-            message = display_alert_message(params, active_by_unit[unit_number]),
-            message_key = "#" .. tostring(unit_number),
-            icon = params and params.icon_signal_id or nil,
-            position = entity.position,
-            surface_index = entity.surface.index,
-            surface_label = surface_name(entity.surface.index),
-            unit_number = unit_number,
-            active = active_by_unit[unit_number] ~= nil,
-            stock_caption = { "speaker-alerts.stock-na" },
-            stock_fp = "err",
-          }
+          rows[#rows + 1] = row
+        elseif not ok then
+          skipped_err = skipped_err + 1
+          if verbose then
+            log(string.format(
+              "[speaker-alerts] build_row_data error unit=%s: %s",
+              tostring(unit_number),
+              tostring(row)
+            ))
+          end
+          -- Still list a minimal row so show_alert speakers never disappear.
+          if show_alert or active_entry then
+            seen[unit_number] = true
+            rows[#rows + 1] = {
+              tick = 0,
+              message = display_alert_message(params, active_entry),
+              message_key = "#" .. tostring(unit_number),
+              icon = params and params.icon_signal_id or nil,
+              position = entity.position,
+              surface_index = entity.surface.index,
+              surface_label = surface_name(entity.surface.index),
+              unit_number = unit_number,
+              active = active_entry ~= nil,
+              stock_caption = { "speaker-alerts.stock-na" },
+              stock_fp = "err",
+            }
+          end
         end
       end
     end
@@ -483,27 +519,12 @@ function mod.collect_alerts(player)
 
   for unit_number, entry in pairs(active_by_unit) do
     if not seen[unit_number] then
-      local entity = resolve_speaker(unit_number, entry.entity)
-      if entity and entity.valid then
-        register_speaker(entity)
-        local ok, row = pcall(build_row_data, entity, unit_number, entry)
-        if ok and row then
-          seen[unit_number] = true
-          rows[#rows + 1] = row
-        else
-          entry.message = display_alert_message(nil, entry)
-          entry.message_key = (type(entry.message) == "string") and entry.message or ("#" .. tostring(unit_number))
-          entry.stock_caption = { "speaker-alerts.stock-na" }
-          entry.stock_fp = "na"
-          rows[#rows + 1] = entry
-        end
-      else
-        entry.message = display_alert_message(nil, entry)
-        entry.message_key = (type(entry.message) == "string") and entry.message or ("#" .. tostring(unit_number))
-        entry.stock_caption = { "speaker-alerts.stock-na" }
-        entry.stock_fp = "na"
-        rows[#rows + 1] = entry
-      end
+      entry.message = display_alert_message(nil, entry)
+      entry.message_key = (type(entry.message) == "string") and entry.message or ("#" .. tostring(unit_number))
+      entry.stock_caption = { "speaker-alerts.stock-na" }
+      entry.stock_fp = "na"
+      rows[#rows + 1] = entry
+      seen[unit_number] = true
     end
   end
 
@@ -513,6 +534,17 @@ function mod.collect_alerts(player)
     entry.stock_caption = { "speaker-alerts.stock-na" }
     entry.stock_fp = "na"
     rows[#rows + 1] = entry
+  end
+
+  if verbose or #rows <= 1 or skipped_no_alert > 0 then
+    log(string.format(
+      "[speaker-alerts] listed=%d speakers_found=%d skipped_no_alert=%d skipped_err=%d skipped_invalid=%d",
+      #rows,
+      #speakers,
+      skipped_no_alert,
+      skipped_err,
+      skipped_invalid
+    ))
   end
 
   table.sort(rows, function(a, b)
@@ -715,7 +747,7 @@ function mod.refresh_gui(player, force)
     force = true
   end
 
-  local rows = mod.collect_alerts(player)
+  local rows = mod.collect_alerts(player, force and true or false)
   local fingerprint = rows_fingerprint(rows)
   if not force and storage.gui_fingerprint[player.index] == fingerprint then
     return
@@ -756,6 +788,19 @@ function mod.refresh_gui(player, force)
   local prev_count = storage.gui_row_count[player.index] or 0
   local n = #rows
 
+  -- Rebuild all rows when the count changes so a second speaker never stays hidden.
+  if n ~= prev_count then
+    list.clear()
+    prev_count = 0
+    if #rows == 0 then
+      list.add({
+        type = "label",
+        name = GUI_PREFIX .. "empty",
+        caption = { "speaker-alerts.empty" },
+      })
+    end
+  end
+
   for i = 1, n do
     local row_name = GUI_PREFIX .. "row_" .. i
     local row_flow = list[row_name]
@@ -765,7 +810,6 @@ function mod.refresh_gui(player, force)
     row_flow.visible = true
     local ok_update = pcall(update_row, row_flow, rows[i])
     if not ok_update then
-      -- Keep the row slot visible even if one field fails to bind.
       row_flow.visible = true
     end
   end
@@ -777,7 +821,7 @@ function mod.refresh_gui(player, force)
     end
   end
 
-  storage.gui_row_count[player.index] = math.max(prev_count, n)
+  storage.gui_row_count[player.index] = n
 end
 
 function mod.open_gui(player)
@@ -907,7 +951,8 @@ local function goto_alert(player, tags)
   local position = { x = tags.x, y = tags.y }
 
   if tags.unit_number then
-    local entity = resolve_speaker(tags.unit_number, nil)
+    ensure_storage()
+    local entity = storage.speakers[tags.unit_number]
     if entity and entity.valid then
       position = entity.position
       surface = entity.surface

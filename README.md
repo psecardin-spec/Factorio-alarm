@@ -9,7 +9,7 @@ Mod Factorio **2.1** — fenêtre **compacte** listant **tous** les haut-parleur
 3. **Message complet** (retour à la ligne si besoin)  
 4. Bouton **Aller**
 
-Seuil / niveau / % circuit, surface, heure, âge : **infobulle** au survol.
+Seuil / niveau / % circuit (+ état) : **infobulle** au survol (pas de surface / coordonnées).
 
 La fenêtre est **épinglable** (pas via `player.opened`) : ouvrir une alerte vanilla, la carte ou une entité ne la ferme pas. Fermeture via **X** ou le raccourci.
 
