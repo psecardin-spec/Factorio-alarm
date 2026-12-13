@@ -16,6 +16,7 @@ local SHORTCUT_NAME = "speaker-alerts-toggle"
 local INPUT_NAME = "speaker-alerts-toggle"
 local ROW_HEIGHT = 28
 local ICON_SIZE = 20
+local MSG_MIN_WIDTH = 220
 
 local function ensure_storage()
   storage.gui_open = storage.gui_open or {}
@@ -344,27 +345,25 @@ local function collect_active_alerts(player)
 end
 
 local function row_tooltip(row)
-  local parts = {
-    "speaker-alerts.row-tooltip",
-    row.surface_label or "?",
-    string.format("%d, %d", math.floor(row.position.x), math.floor(row.position.y)),
-  }
+  local stock = row.stock_caption or { "speaker-alerts.stock-na" }
+  local surface = row.surface_label or "?"
+  local pos = string.format("%d, %d", math.floor(row.position.x), math.floor(row.position.y))
   if row.active and row.tick and row.tick > 0 then
     local age_seconds = math.max(0, math.floor((game.tick - row.tick) / 60))
-    parts[#parts + 1] = format_clock(row.tick)
-    parts[#parts + 1] = tostring(age_seconds)
     return {
       "speaker-alerts.row-tooltip-active",
-      parts[2],
-      parts[3],
-      parts[4],
-      parts[5],
+      stock,
+      surface,
+      pos,
+      format_clock(row.tick),
+      tostring(age_seconds),
     }
   end
   return {
     "speaker-alerts.row-tooltip",
-    parts[2],
-    parts[3],
+    stock,
+    surface,
+    pos,
   }
 end
 
@@ -578,7 +577,6 @@ local function create_row(list, index)
   row_flow.style.vertical_align = "center"
   row_flow.style.horizontal_spacing = 6
   row_flow.style.minimal_height = ROW_HEIGHT
-  row_flow.style.maximal_height = ROW_HEIGHT
 
   local dot = row_flow.add({
     type = "label",
@@ -595,23 +593,15 @@ local function create_row(list, index)
   })
   icon.style.size = ICON_SIZE
 
+  -- Full alert message in-row (wraps). Stock/threshold live in tooltip only.
   local msg = row_flow.add({
     type = "label",
     name = "msg",
     caption = "",
   })
-  msg.style.width = 110
-  msg.style.single_line = true
-
-  local stock = row_flow.add({
-    type = "label",
-    name = "stock",
-    caption = "",
-  })
-  stock.style.horizontally_stretchable = true
-  stock.style.minimal_width = 120
-  stock.style.maximal_width = 180
-  stock.style.single_line = true
+  msg.style.minimal_width = MSG_MIN_WIDTH
+  msg.style.horizontally_stretchable = true
+  msg.style.single_line = false
 
   local goto_btn = row_flow.add({
     type = "button",
@@ -646,11 +636,19 @@ local function update_row(row_flow, row)
   set_icon_sprite(row_flow.icon, row.icon)
   row_flow.icon.tooltip = tip
 
-  row_flow.msg.caption = row.message
-  row_flow.msg.tooltip = tip
+  local msg = row_flow.msg
+  msg.caption = row.message
+  msg.tooltip = tip
+  msg.style.single_line = false
+  msg.style.horizontally_stretchable = true
+  msg.style.minimal_width = MSG_MIN_WIDTH
 
-  row_flow.stock.caption = row.stock_caption or { "speaker-alerts.stock-na" }
-  row_flow.stock.tooltip = tip
+  -- Hide legacy stock column from older in-session row widgets.
+  local stock = row_flow.stock
+  if stock and stock.valid then
+    stock.visible = false
+    stock.caption = ""
+  end
 
   local goto_btn = row_flow["goto"]
   goto_btn.tags = {

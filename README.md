@@ -6,11 +6,10 @@ Mod Factorio **2.1** — fenêtre **compacte** listant **tous** les haut-parleur
 
 1. Cercle **rouge** = en alerte, **vert** = inactive  
 2. Icône d’alerte  
-3. Message / nom  
-4. Stock circuit, ex. `alarme à 240000 gaz de houille — 80%`  
-5. Bouton **Aller**
+3. **Message complet** (retour à la ligne si besoin)  
+4. Bouton **Aller**
 
-Surface / heure / âge : dans l’infobulle de la ligne.
+Seuil / niveau / % circuit, surface, heure, âge : **infobulle** au survol.
 
 La fenêtre est **épinglable** (pas via `player.opened`) : ouvrir une alerte vanilla, la carte ou une entité ne la ferme pas. Fermeture via **X** ou le raccourci.
 
