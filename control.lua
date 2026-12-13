@@ -19,6 +19,9 @@ local ICON_SIZE = 20
 
 local function ensure_storage()
   storage.gui_open = storage.gui_open or {}
+  --- Map unit_number -> LuaEntity. Must store the entity itself:
+  --- programmable-speaker has no "get-by-unit-number" prototype flag, so
+  --- game.get_entity_by_unit_number always returns nil for them.
   storage.speakers = storage.speakers or {}
   storage.gui_fingerprint = storage.gui_fingerprint or {}
   storage.gui_row_count = storage.gui_row_count or {}
@@ -117,9 +120,7 @@ local function register_speaker(entity)
     return
   end
   ensure_storage()
-  storage.speakers[entity.unit_number] = {
-    surface_index = entity.surface.index,
-  }
+  storage.speakers[entity.unit_number] = entity
 end
 
 local function unregister_entity(entity)
@@ -130,16 +131,38 @@ local function unregister_entity(entity)
   storage.speakers[entity.unit_number] = nil
 end
 
+local function scan_surface_speakers(surface)
+  if not surface or not surface.valid then
+    return
+  end
+  local found = surface.find_entities_filtered({ type = "programmable-speaker" })
+  if not found or #found == 0 then
+    found = surface.find_entities_filtered({ name = "programmable-speaker" })
+  end
+  for _, entity in pairs(found) do
+    register_speaker(entity)
+  end
+end
+
 local function scan_all_speakers()
   ensure_storage()
   storage.speakers = {}
   for _, surface in pairs(game.surfaces) do
-    if surface.valid then
-      for _, entity in pairs(surface.find_entities_filtered({ type = "programmable-speaker" })) do
-        register_speaker(entity)
-      end
-    end
+    scan_surface_speakers(surface)
   end
+  storage.scan_tick = game.tick
+end
+
+local function resolve_speaker(unit_number, hint_entity)
+  if hint_entity and hint_entity.valid and is_programmable_speaker(hint_entity) then
+    return hint_entity
+  end
+  ensure_storage()
+  local entity = storage.speakers[unit_number]
+  if entity and entity.valid then
+    return entity
+  end
+  return nil
 end
 
 --- Sum first_signal across red+green (what the speaker effectively sees).
@@ -302,6 +325,7 @@ local function collect_active_alerts(player)
               surface_index = surface_index,
               surface_label = surface_name(surface_index),
               unit_number = (target and target.valid and target.unit_number) or nil,
+              entity = (target and target.valid) and target or nil,
               active = true,
             }
 
@@ -391,31 +415,75 @@ function mod.collect_alerts(player)
   end
 
   ensure_storage()
-  -- Heal registry: empty, or periodically while the window is used.
-  if (not next(storage.speakers)) or (game.tick - (storage.scan_tick or 0) > 600) then
+  -- Heal registry: empty, old unit-number-only format, or periodically.
+  local needs_scan = not next(storage.speakers)
+    or (game.tick - (storage.scan_tick or 0) > 600)
+  if not needs_scan then
+    local any_valid = false
+    for _, value in pairs(storage.speakers) do
+      -- Old 0.3.x format was { surface_index = N } (no .valid).
+      if type(value) == "table" and value.surface_index ~= nil and value.valid == nil then
+        needs_scan = true
+        break
+      end
+      if value and value.valid then
+        any_valid = true
+      end
+    end
+    if not any_valid then
+      needs_scan = true
+    end
+  end
+  if needs_scan then
     scan_all_speakers()
-    storage.scan_tick = game.tick
   end
 
   local active_by_unit, active_orphans = collect_active_alerts(player)
   local seen = {}
 
-  for unit_number, _ in pairs(storage.speakers) do
-    local entity = game.get_entity_by_unit_number(unit_number)
+  for unit_number, stored in pairs(storage.speakers) do
+    local entity = stored
+    -- Old format migration: { surface_index = N }
+    if entity and entity.valid == nil and entity.surface_index then
+      storage.speakers[unit_number] = nil
+      entity = nil
+    end
     if not entity or not entity.valid then
       storage.speakers[unit_number] = nil
     else
+      -- Refresh stored ref after load remap
+      storage.speakers[unit_number] = entity
       local ok, row = pcall(build_row_data, entity, unit_number, active_by_unit[unit_number])
       if ok and row then
         seen[unit_number] = true
         rows[#rows + 1] = row
+      elseif not ok then
+        -- One bad speaker must not empty the list; still try a minimal row.
+        local params = alert_params_of(entity)
+        if params and params.show_alert then
+          seen[unit_number] = true
+          rows[#rows + 1] = {
+            tick = 0,
+            message = (params.alert_message ~= nil and params.alert_message ~= "" and params.alert_message)
+              or { "speaker-alerts.no-message" },
+            message_key = tostring(params.alert_message or ""),
+            icon = params.icon_signal_id,
+            position = entity.position,
+            surface_index = entity.surface.index,
+            surface_label = surface_name(entity.surface.index),
+            unit_number = unit_number,
+            active = active_by_unit[unit_number] ~= nil,
+            stock_caption = { "speaker-alerts.stock-na" },
+            stock_fp = "err",
+          }
+        end
       end
     end
   end
 
   for unit_number, entry in pairs(active_by_unit) do
     if not seen[unit_number] then
-      local entity = game.get_entity_by_unit_number(unit_number)
+      local entity = resolve_speaker(unit_number, entry.entity)
       if entity and entity.valid then
         register_speaker(entity)
         local ok, row = pcall(build_row_data, entity, unit_number, entry)
@@ -532,7 +600,7 @@ local function create_row(list, index)
     name = "msg",
     caption = "",
   })
-  msg.style.width = 200
+  msg.style.width = 110
   msg.style.single_line = true
 
   local stock = row_flow.add({
@@ -541,7 +609,8 @@ local function create_row(list, index)
     caption = "",
   })
   stock.style.horizontally_stretchable = true
-  stock.style.minimal_width = 220
+  stock.style.minimal_width = 120
+  stock.style.maximal_width = 180
   stock.style.single_line = true
 
   local goto_btn = row_flow.add({
@@ -551,7 +620,8 @@ local function create_row(list, index)
     style = "tool_button",
     mouse_button_filter = { "left" },
   })
-  goto_btn.style.minimal_width = 40
+  goto_btn.style.minimal_width = 36
+  goto_btn.style.maximal_width = 44
   goto_btn.style.maximal_height = 24
   goto_btn.style.padding = 0
 
@@ -777,8 +847,8 @@ function mod.open_gui(player)
     vertical_scroll_policy = "auto-and-reserve-space",
   })
   list.style.maximal_height = 560
-  list.style.minimal_width = 640
-  list.style.maximal_width = 720
+  list.style.minimal_width = 320
+  list.style.maximal_width = 360
   list.style.padding = 2
 
   -- Pin-able: do NOT set player.opened. That would destroy this frame when
@@ -786,8 +856,8 @@ function mod.open_gui(player)
   ensure_storage()
   storage.gui_open[player.index] = true
   storage.gui_fingerprint[player.index] = nil
+  storage.gui_row_count[player.index] = nil
   scan_all_speakers()
-  storage.scan_tick = game.tick
   if player.is_shortcut_available(SHORTCUT_NAME) then
     player.set_shortcut_toggled(SHORTCUT_NAME, true)
   end
@@ -819,10 +889,22 @@ local function goto_alert(player, tags)
   local position = { x = tags.x, y = tags.y }
 
   if tags.unit_number then
-    local entity = game.get_entity_by_unit_number(tags.unit_number)
+    local entity = resolve_speaker(tags.unit_number, nil)
     if entity and entity.valid then
       position = entity.position
       surface = entity.surface
+    else
+      for _, found in pairs(surface.find_entities_filtered({
+        type = "programmable-speaker",
+        position = position,
+        radius = 2,
+      })) do
+        if found.valid and found.unit_number == tags.unit_number then
+          position = found.position
+          register_speaker(found)
+          break
+        end
+      end
     end
   end
 
@@ -965,8 +1047,16 @@ end
 local function on_surface_deleted(event)
   ensure_storage()
   local surface_index = event.surface_index
-  for unit_number, meta in pairs(storage.speakers) do
-    if meta.surface_index == surface_index then
+  for unit_number, entity in pairs(storage.speakers) do
+    local gone = false
+    if not entity or (entity.valid == false) then
+      gone = true
+    elseif entity.valid and entity.surface and entity.surface.index == surface_index then
+      gone = true
+    elseif type(entity) == "table" and entity.surface_index == surface_index then
+      gone = true
+    end
+    if gone then
       storage.speakers[unit_number] = nil
     end
   end
