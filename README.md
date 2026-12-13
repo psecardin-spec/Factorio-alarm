@@ -24,6 +24,8 @@ Copiez le dossier `speaker-alerts` dans `~/Library/Application Support/factorio/
 ## Limites
 
 - Le registre stocke les **LuaEntity** (pas `get_entity_by_unit_number` : le prototype `programmable-speaker` n’a pas le flag `get-by-unit-number`).
+- Ne pas modifier `storage.speakers` pendant un `pairs()` (sinon des haut-parleurs sont sautés).
+- Le message d’alerte est une **string** plain pour le label ; largeur fixe anti-squash.
 - Pas de virtualisation native GUI Factorio : réutilisation des lignes + skip si rien n’a changé.  
 - Pas de fil = pas de valeur courante (seuil seul ou « — »).  
 - Comparaison signal/signal : valeurs affichées, sans %.

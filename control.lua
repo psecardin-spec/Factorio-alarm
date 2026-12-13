@@ -16,7 +16,8 @@ local SHORTCUT_NAME = "speaker-alerts-toggle"
 local INPUT_NAME = "speaker-alerts-toggle"
 local ROW_HEIGHT = 28
 local ICON_SIZE = 20
-local MSG_MIN_WIDTH = 220
+local MSG_WIDTH = 250
+local GUI_LAYOUT_VERSION = 3
 
 local function ensure_storage()
   storage.gui_open = storage.gui_open or {}
@@ -26,6 +27,7 @@ local function ensure_storage()
   storage.speakers = storage.speakers or {}
   storage.gui_fingerprint = storage.gui_fingerprint or {}
   storage.gui_row_count = storage.gui_row_count or {}
+  storage.gui_layout_version = storage.gui_layout_version or {}
   storage.scan_tick = storage.scan_tick or 0
 end
 
@@ -110,10 +112,36 @@ local function alert_params_of(entity)
   local ok, params = pcall(function()
     return entity.alert_parameters
   end)
-  if not ok then
+  if not ok or params == nil then
     return nil
   end
   return params
+end
+
+--- Factorio GUI captions need a plain string or LocalisedString table.
+--- Copy alert_message out of alert_parameters as a displayable value.
+local function display_alert_message(params, active_entry)
+  local raw = params and params.alert_message
+  if type(raw) == "string" then
+    -- Trim; keep content even if only whitespace was unlikely.
+    if raw ~= "" then
+      return raw
+    end
+  elseif type(raw) == "number" or type(raw) == "boolean" then
+    return tostring(raw)
+  elseif type(raw) == "table" then
+    -- Already a LocalisedString-like table from some API paths.
+    return raw
+  end
+
+  if active_entry and active_entry.message ~= nil and active_entry.message ~= "" then
+    local m = active_entry.message
+    if type(m) == "string" or type(m) == "table" or type(m) == "number" then
+      return m
+    end
+  end
+
+  return { "speaker-alerts.no-message" }
 end
 
 local function register_speaker(entity)
@@ -369,20 +397,14 @@ end
 
 local function build_row_data(entity, unit_number, active_entry)
   local params = alert_params_of(entity)
-  local show_alert = params and params.show_alert and true or false
+  local show_alert = params ~= nil and params.show_alert == true
   -- Always keep currently firing alerts visible even if params read is flaky.
   if not show_alert and not active_entry then
     return nil
   end
 
-  local message
-  if params and params.alert_message ~= nil and params.alert_message ~= "" then
-    message = params.alert_message
-  elseif active_entry and active_entry.message then
-    message = active_entry.message
-  else
-    message = { "speaker-alerts.no-message" }
-  end
+  local message = display_alert_message(params, active_entry)
+  local message_key = (type(message) == "string") and message or ("#" .. tostring(unit_number))
 
   local icon = params and params.icon_signal_id or nil
   if (not icon or not icon.name) and active_entry then
@@ -395,7 +417,7 @@ local function build_row_data(entity, unit_number, active_entry)
   return {
     tick = active_entry and active_entry.tick or 0,
     message = message,
-    message_key = (type(message) == "string") and message or "",
+    message_key = message_key,
     icon = icon,
     position = entity.position,
     surface_index = entity.surface.index,
@@ -414,59 +436,38 @@ function mod.collect_alerts(player)
   end
 
   ensure_storage()
-  -- Heal registry: empty, old unit-number-only format, or periodically.
-  local needs_scan = not next(storage.speakers)
-    or (game.tick - (storage.scan_tick or 0) > 600)
-  if not needs_scan then
-    local any_valid = false
-    for _, value in pairs(storage.speakers) do
-      -- Old 0.3.x format was { surface_index = N } (no .valid).
-      if type(value) == "table" and value.surface_index ~= nil and value.valid == nil then
-        needs_scan = true
-        break
-      end
-      if value and value.valid then
-        any_valid = true
-      end
-    end
-    if not any_valid then
-      needs_scan = true
-    end
-  end
-  if needs_scan then
-    scan_all_speakers()
-  end
+  -- Always rebuild registry from surfaces while the GUI is used.
+  -- Avoids stale refs and never mutates storage.speakers during pairs().
+  scan_all_speakers()
 
   local active_by_unit, active_orphans = collect_active_alerts(player)
   local seen = {}
 
-  for unit_number, stored in pairs(storage.speakers) do
-    local entity = stored
-    -- Old format migration: { surface_index = N }
-    if entity and entity.valid == nil and entity.surface_index then
-      storage.speakers[unit_number] = nil
-      entity = nil
-    end
+  -- Snapshot keys first — never nil entries while iterating pairs().
+  local unit_numbers = {}
+  for unit_number, _ in pairs(storage.speakers) do
+    unit_numbers[#unit_numbers + 1] = unit_number
+  end
+
+  for i = 1, #unit_numbers do
+    local unit_number = unit_numbers[i]
+    local entity = storage.speakers[unit_number]
     if not entity or not entity.valid then
       storage.speakers[unit_number] = nil
     else
-      -- Refresh stored ref after load remap
-      storage.speakers[unit_number] = entity
       local ok, row = pcall(build_row_data, entity, unit_number, active_by_unit[unit_number])
       if ok and row then
         seen[unit_number] = true
         rows[#rows + 1] = row
       elseif not ok then
-        -- One bad speaker must not empty the list; still try a minimal row.
         local params = alert_params_of(entity)
-        if params and params.show_alert then
+        if (params and params.show_alert == true) or active_by_unit[unit_number] then
           seen[unit_number] = true
           rows[#rows + 1] = {
             tick = 0,
-            message = (params.alert_message ~= nil and params.alert_message ~= "" and params.alert_message)
-              or { "speaker-alerts.no-message" },
-            message_key = tostring(params.alert_message or ""),
-            icon = params.icon_signal_id,
+            message = display_alert_message(params, active_by_unit[unit_number]),
+            message_key = "#" .. tostring(unit_number),
+            icon = params and params.icon_signal_id or nil,
             position = entity.position,
             surface_index = entity.surface.index,
             surface_label = surface_name(entity.surface.index),
@@ -490,24 +491,27 @@ function mod.collect_alerts(player)
           seen[unit_number] = true
           rows[#rows + 1] = row
         else
+          entry.message = display_alert_message(nil, entry)
+          entry.message_key = (type(entry.message) == "string") and entry.message or ("#" .. tostring(unit_number))
           entry.stock_caption = { "speaker-alerts.stock-na" }
           entry.stock_fp = "na"
-          entry.message_key = (type(entry.message) == "string") and entry.message or ""
           rows[#rows + 1] = entry
         end
       else
+        entry.message = display_alert_message(nil, entry)
+        entry.message_key = (type(entry.message) == "string") and entry.message or ("#" .. tostring(unit_number))
         entry.stock_caption = { "speaker-alerts.stock-na" }
         entry.stock_fp = "na"
-        entry.message_key = (type(entry.message) == "string") and entry.message or ""
         rows[#rows + 1] = entry
       end
     end
   end
 
   for _, entry in ipairs(active_orphans) do
+    entry.message = display_alert_message(nil, entry)
+    entry.message_key = (type(entry.message) == "string") and entry.message or "?"
     entry.stock_caption = { "speaker-alerts.stock-na" }
     entry.stock_fp = "na"
-    entry.message_key = (type(entry.message) == "string") and entry.message or ""
     rows[#rows + 1] = entry
   end
 
@@ -551,6 +555,7 @@ local function destroy_gui(player)
   storage.gui_open[player.index] = nil
   storage.gui_fingerprint[player.index] = nil
   storage.gui_row_count[player.index] = nil
+  storage.gui_layout_version[player.index] = nil
   if player.is_shortcut_available(SHORTCUT_NAME) then
     player.set_shortcut_toggled(SHORTCUT_NAME, false)
   end
@@ -593,15 +598,16 @@ local function create_row(list, index)
   })
   icon.style.size = ICON_SIZE
 
-  -- Full alert message in-row (wraps). Stock/threshold live in tooltip only.
+  -- Plain string caption; fixed width so the label is not squashed to 0px.
   local msg = row_flow.add({
     type = "label",
     name = "msg",
-    caption = "",
+    caption = " ",
   })
-  msg.style.minimal_width = MSG_MIN_WIDTH
-  msg.style.horizontally_stretchable = true
+  msg.style.width = MSG_WIDTH
   msg.style.single_line = false
+  msg.style.horizontally_squashable = false
+  msg.style.horizontally_stretchable = false
 
   local goto_btn = row_flow.add({
     type = "button",
@@ -637,18 +643,23 @@ local function update_row(row_flow, row)
   row_flow.icon.tooltip = tip
 
   local msg = row_flow.msg
-  msg.caption = row.message
-  msg.tooltip = tip
-  msg.style.single_line = false
-  msg.style.horizontally_stretchable = true
-  msg.style.minimal_width = MSG_MIN_WIDTH
-
-  -- Hide legacy stock column from older in-session row widgets.
-  local stock = row_flow.stock
-  if stock and stock.valid then
-    stock.visible = false
-    stock.caption = ""
+  local caption = row.message
+  if caption == nil or caption == "" then
+    caption = { "speaker-alerts.no-message" }
   end
+  -- Assign as plain string when possible (most reliable for Factorio labels).
+  if type(caption) == "string" then
+    msg.caption = caption
+  elseif type(caption) == "number" or type(caption) == "boolean" then
+    msg.caption = tostring(caption)
+  else
+    msg.caption = caption
+  end
+  msg.tooltip = tip
+  msg.style.width = MSG_WIDTH
+  msg.style.single_line = false
+  msg.style.horizontally_squashable = false
+  msg.style.horizontally_stretchable = false
 
   local goto_btn = row_flow["goto"]
   goto_btn.tags = {
@@ -694,9 +705,18 @@ function mod.refresh_gui(player, force)
     return
   end
 
+  ensure_storage()
+  -- Drop legacy row widgets (stock column / squashed label) once.
+  if storage.gui_layout_version[player.index] ~= GUI_LAYOUT_VERSION then
+    list.clear()
+    storage.gui_row_count[player.index] = 0
+    storage.gui_fingerprint[player.index] = nil
+    storage.gui_layout_version[player.index] = GUI_LAYOUT_VERSION
+    force = true
+  end
+
   local rows = mod.collect_alerts(player)
   local fingerprint = rows_fingerprint(rows)
-  ensure_storage()
   if not force and storage.gui_fingerprint[player.index] == fingerprint then
     return
   end
